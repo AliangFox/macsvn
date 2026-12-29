@@ -29,6 +29,24 @@ check(badges["/wc/sub"] == "modified", "parent badge")
 check(badges["/wc"] == "modified", "root badge")
 check(badges["/wc/new.txt"] == "unversioned", "unversioned")
 
+let missingXML = """
+<status>
+<target path="/wc">
+<entry path="/wc/committed.txt">
+<wc-status item="missing" revision="7" props="none"></wc-status>
+</entry>
+<entry path="/wc/added-then-deleted.txt">
+<wc-status item="missing" revision="-1" props="none"></wc-status>
+</entry>
+</target>
+</status>
+"""
+let missingEntries = SvnXML.parseStatus(missingXML, cwd: URL(fileURLWithPath: "/wc"))
+check(missingEntries.count == 2, "missing count")
+check(missingEntries[0].isUncommittedMissing == false, "committed missing -> delete")
+check(missingEntries[1].isUncommittedMissing == true, "uncommitted missing -> revert")
+check(StatusEntry(path: "/wc/a", item: "modified", badge: nil).isUncommittedMissing == false, "modified not missing")
+
 let infoXML = """
 <info><entry path="/wc" revision="3" kind="dir">
 <url>https://svn.example.com/repo/trunk</url>

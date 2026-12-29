@@ -23,7 +23,7 @@ final class CommitWindow: NSWindowController, NSTableViewDataSource, NSTableView
     private let history: [String]
     private let onDiff: ((StatusEntry) -> Void)?
     private let onShowLog: (() -> Void)?
-    private let onCommit: (String, [String], [String]) -> Void
+    private let onCommit: (String, [String], [String], [String]) -> Void
 
     private let table = CommitTableView()
     private let messageScroll = NSTextView.scrollableTextView()
@@ -40,7 +40,7 @@ final class CommitWindow: NSWindowController, NSTableViewDataSource, NSTableView
     private lazy var checkUnversionedBtn = makeQuickButton("未版本化", #selector(toggleUnversionedCategory))
     private lazy var checkVersionedBtn = makeQuickButton("已版本化", #selector(toggleVersionedCategory))
     private lazy var checkAddedBtn = makeQuickButton("新增", #selector(toggleAddedCategory))
-    private lazy var checkDeletedBtn = makeQuickButton("已删除", #selector(toggleDeletedCategory))
+    private lazy var checkDeletedBtn = makeQuickButton("已删除/缺失", #selector(toggleDeletedCategory))
     private lazy var checkModifiedBtn = makeQuickButton("已修改", #selector(toggleModifiedCategory))
     private lazy var checkFilesBtn = makeQuickButton("文件", #selector(toggleFilesCategory))
     private lazy var checkDirsBtn = makeQuickButton("目录", #selector(toggleDirsCategory))
@@ -52,7 +52,7 @@ final class CommitWindow: NSWindowController, NSTableViewDataSource, NSTableView
         history: [String],
         onDiff: ((StatusEntry) -> Void)? = nil,
         onShowLog: (() -> Void)? = nil,
-        onCommit: @escaping (_ message: String, _ pathsToCommit: [String], _ unversionedToAdd: [String]) -> Void
+        onCommit: @escaping (_ message: String, _ pathsToCommit: [String], _ unversionedToAdd: [String], _ missingToDelete: [String]) -> Void
     ) {
         self.target = target
         self.history = history
@@ -399,8 +399,14 @@ final class CommitWindow: NSWindowController, NSTableViewDataSource, NSTableView
             return
         }
         let entry = entries[visibleIndices[row]]
-        contextOpenItem.title = entry.item == "unversioned" ? "打开文件" : "对比差异"
-        contextOpenItem.isEnabled = true
+        if entry.item == "unversioned" {
+            contextOpenItem.title = "打开文件"
+        } else if entry.item == "missing" {
+            contextOpenItem.title = "对比差异（文件已缺失，无法对比）"
+        } else {
+            contextOpenItem.title = "对比差异"
+        }
+        contextOpenItem.isEnabled = entry.item != "missing"
         contextRevealItem.isEnabled = true
     }
 
@@ -451,6 +457,8 @@ final class CommitWindow: NSWindowController, NSTableViewDataSource, NSTableView
         let entry = entries[visibleIndices[row]]
         if entry.item == "unversioned" {
             NSWorkspace.shared.open(URL(fileURLWithPath: entry.path))
+        } else if entry.item == "missing" {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.path).deletingLastPathComponent()])
         } else {
             onDiff?(entry)
         }
@@ -496,7 +504,7 @@ final class CommitWindow: NSWindowController, NSTableViewDataSource, NSTableView
     }
 
     @objc private func toggleDeletedCategory() {
-        toggleCategory(visibleIndices.filter { entries[$0].item == "deleted" })
+        toggleCategory(visibleIndices.filter { entries[$0].item == "deleted" || entries[$0].item == "missing" })
     }
 
     @objc private func toggleModifiedCategory() {
@@ -542,8 +550,9 @@ final class CommitWindow: NSWindowController, NSTableViewDataSource, NSTableView
         let selected = visibleIndices.compactMap { checks[$0] ? entries[$0] : nil }
         guard !text.isEmpty, !selected.isEmpty else { return }
         let toAdd = selected.filter { $0.item == "unversioned" }.map(\.path)
+        let toDelete = selected.filter { $0.item == "missing" }.map(\.path)
         let allPaths = selected.map(\.path)
-        onCommit(text, allPaths, toAdd)
+        onCommit(text, allPaths, toAdd, toDelete)
         close()
     }
 
@@ -554,13 +563,19 @@ final class CommitWindow: NSWindowController, NSTableViewDataSource, NSTableView
         let selectedIndices = visibleIndices.filter { checks[$0] }
         let selectedCount = selectedIndices.count
         let selectedUnversioned = selectedIndices.filter { entries[$0].item == "unversioned" }.count
+        let selectedMissing = selectedIndices.filter { entries[$0].item == "missing" && !entries[$0].isUncommittedMissing }.count
+        let selectedUncommittedMissing = selectedIndices.filter { entries[$0].isUncommittedMissing }.count
 
         button.isEnabled = !text.isEmpty && selectedCount > 0
         hintLabel.stringValue = text.isEmpty ? "请填写提交说明（⌘+回车提交）" : "⌘+回车提交"
-        if selectedUnversioned > 0 {
-            countLabel.stringValue = "已选 \(selectedCount) 项（含 \(selectedUnversioned) 项未版本化，将自动添加），共 \(visibleIndices.count) 项"
-        } else {
+        var notes: [String] = []
+        if selectedUnversioned > 0 { notes.append("含 \(selectedUnversioned) 项未版本化，将自动添加") }
+        if selectedMissing > 0 { notes.append("含 \(selectedMissing) 项缺失，将标记为删除") }
+        if selectedUncommittedMissing > 0 { notes.append("含 \(selectedUncommittedMissing) 项新增后已删除，将撤销增加") }
+        if notes.isEmpty {
             countLabel.stringValue = "已选 \(selectedCount) 项，共 \(visibleIndices.count) 项"
+        } else {
+            countLabel.stringValue = "已选 \(selectedCount) 项（\(notes.joined(separator: "；"))），共 \(visibleIndices.count) 项"
         }
 
         checkAllBtn.isEnabled = visibleIndices.contains { isCheckable($0) }
@@ -568,7 +583,7 @@ final class CommitWindow: NSWindowController, NSTableViewDataSource, NSTableView
         checkUnversionedBtn.isEnabled = visibleIndices.contains { entries[$0].item == "unversioned" }
         checkVersionedBtn.isEnabled = visibleIndices.contains { entries[$0].item != "unversioned" && isCheckable($0) }
         checkAddedBtn.isEnabled = visibleIndices.contains { entries[$0].item == "added" }
-        checkDeletedBtn.isEnabled = visibleIndices.contains { entries[$0].item == "deleted" }
+        checkDeletedBtn.isEnabled = visibleIndices.contains { entries[$0].item == "deleted" || entries[$0].item == "missing" }
         checkModifiedBtn.isEnabled = visibleIndices.contains { entries[$0].item == "modified" || entries[$0].item == "replaced" }
         checkFilesBtn.isEnabled = visibleIndices.contains { !isDirFlags[$0] && isCheckable($0) }
         checkDirsBtn.isEnabled = visibleIndices.contains { isDirFlags[$0] && isCheckable($0) }

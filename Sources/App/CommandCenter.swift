@@ -704,7 +704,7 @@ final class CommandCenter: NSObject, NSWindowDelegate {
             }
             let wanted = Set(paths)
             let entries = SvnXML.parseStatus(result.stdoutText, cwd: cwd).filter { entry in
-                guard ["added", "modified", "deleted", "replaced", "conflicted", "unversioned"].contains(entry.item) else { return false }
+                guard ["added", "modified", "deleted", "missing", "replaced", "conflicted", "unversioned"].contains(entry.item) else { return false }
                 return wanted.contains { target in
                     PathID.isInside(entry.path, root: target)
                         || PathID.isInside(target, root: entry.path)
@@ -734,7 +734,7 @@ final class CommandCenter: NSObject, NSWindowDelegate {
                 onShowLog: { [weak self] in
                     self?.showLog(target.targetPath, cwd: cwd)
                 },
-                onCommit: { [weak self] message, chosen, unversionedToAdd in
+                onCommit: { [weak self] message, chosen, unversionedToAdd, missingToDelete in
                     guard let self else { return }
                     let doCommit: ([String]) -> Void = { commitPaths in
                         self.launch(title: "提交", actionArgs: SvnCommands.commit(commitPaths, message: message), cwd: cwd, write: true, password: nil, username: nil, trust: false, promptsLeft: 2) { result in
@@ -748,8 +748,46 @@ final class CommandCenter: NSObject, NSWindowDelegate {
                             }
                         }
                     }
+                    let markDeleted: ([String]) -> Void = { paths in
+                        if missingToDelete.isEmpty {
+                            doCommit(paths)
+                            return
+                        }
+                        self.launch(title: "读取状态", actionArgs: SvnCommands.status(cwd.path), cwd: cwd, write: false, password: nil, username: nil, trust: false, promptsLeft: 1, quiet: true) { statusRes in
+                            let all = statusRes.code == 0 ? SvnXML.parseStatus(statusRes.stdoutText, cwd: cwd) : []
+                            let byPath = Dictionary(uniqueKeysWithValues: all.map { (PathID.normalize($0.path), $0) })
+                            let toRevert = missingToDelete.filter { byPath[PathID.normalize($0)]?.isUncommittedMissing == true }
+                            let toDelete = missingToDelete.filter { byPath[PathID.normalize($0)]?.isUncommittedMissing != true }
+                            func finish() {
+                                if toDelete.isEmpty {
+                                    doCommit(paths)
+                                    return
+                                }
+                                self.launch(title: "标记删除", actionArgs: SvnCommands.delete(toDelete), cwd: cwd, write: true, password: nil, username: nil, trust: false, promptsLeft: 1, quiet: true) { delRes in
+                                    guard delRes.code == 0 else {
+                                        self.monitor?.scan(root: cwd.path)
+                                        Dialog.info("标记删除失败", delRes.combinedText)
+                                        return
+                                    }
+                                    doCommit(paths.filter { p in !toRevert.contains(where: { r in PathID.normalize(r) == PathID.normalize(p) }) })
+                                }
+                            }
+                            if toRevert.isEmpty {
+                                finish()
+                            } else {
+                                self.launch(title: "撤销增加", actionArgs: SvnCommands.revert(toRevert, recursive: false), cwd: cwd, write: true, password: nil, username: nil, trust: false, promptsLeft: 1, quiet: true) { revRes in
+                                    guard revRes.code == 0 else {
+                                        self.monitor?.scan(root: cwd.path)
+                                        Dialog.info("撤销增加失败", revRes.combinedText)
+                                        return
+                                    }
+                                    finish()
+                                }
+                            }
+                        }
+                    }
                     if unversionedToAdd.isEmpty {
-                        doCommit(chosen)
+                        markDeleted(chosen)
                     } else {
                         self.launch(title: "纳入版本控制", actionArgs: SvnCommands.add(unversionedToAdd, depth: "infinity"), cwd: cwd, write: true, password: nil, username: nil, trust: false, promptsLeft: 1, quiet: true) { addRes in
                             guard addRes.code == 0 else {
@@ -762,7 +800,7 @@ final class CommandCenter: NSObject, NSWindowDelegate {
                                 addOutput: addRes.stdoutText,
                                 cwd: cwd
                             )
-                            doCommit(commitPaths)
+                            markDeleted(commitPaths)
                         }
                     }
                 }

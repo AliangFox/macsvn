@@ -49,11 +49,18 @@ public struct StatusEntry: Equatable {
     public var path: String
     public var item: String
     public var badge: BadgeKind?
+    public var revision: String?
 
-    public init(path: String, item: String, badge: BadgeKind?) {
+    public init(path: String, item: String, badge: BadgeKind?, revision: String? = nil) {
         self.path = path
         self.item = item
         self.badge = badge
+        self.revision = revision
+    }
+
+    /// 缺失项若尚未提交过（`revision="-1"`，即已 add 未提交后被删），只能 revert，不能 delete。
+    public var isUncommittedMissing: Bool {
+        item == "missing" && revision == "-1"
     }
 
     public var chineseLabel: String {

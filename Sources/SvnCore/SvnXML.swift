@@ -102,6 +102,7 @@ private final class StatusXML: NSObject, XMLParserDelegate {
     private var path: String?
     private var item: String?
     private var hasLock = false
+    private var revision: String?
 
     init(cwd: URL) {
         self.cwd = cwd
@@ -125,8 +126,10 @@ private final class StatusXML: NSObject, XMLParserDelegate {
             path = attributes["path"]
             item = nil
             hasLock = false
+            revision = nil
         } else if name == "wc-status" {
             item = attributes["item"]
+            revision = attributes["revision"]
         } else if name == "lock" {
             hasLock = true
         }
@@ -135,7 +138,7 @@ private final class StatusXML: NSObject, XMLParserDelegate {
     func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
         guard name == "entry", let path, let item else { return }
         let absolute = PathID.resolve(path, cwd: cwd)
-        entries.append(StatusEntry(path: absolute, item: item, badge: BadgeKind.from(item: item, hasLock: hasLock)))
+        entries.append(StatusEntry(path: absolute, item: item, badge: BadgeKind.from(item: item, hasLock: hasLock), revision: revision))
     }
 }
 
