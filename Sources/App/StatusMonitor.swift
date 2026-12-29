@@ -6,10 +6,19 @@ final class StatusMonitor {
     private let queue = DispatchQueue(label: "local.macsvn.status")
     private var streams: [String: FSEventStreamRef] = [:]
     private var boxes: [String: WatchBox] = [:]
-    private var tasks: [String: SvnTask] = [:]
+    private var tasks: [String: [SvnTask]] = [:]
     private var generations: [String: Int] = [:]
     private var pending: [String: DispatchWorkItem] = [:]
+    private var suppressUntil: [String: Date] = [:]
+    private var lastSignatures: [String: StatusSignature] = [:]
     var onStatus: ((String) -> Void)?
+
+    private struct StatusSignature: Equatable {
+        let badges: [String: String]
+        let needsLock: [String]
+        let changeCount: Int
+        let unversionedPaths: [String]
+    }
 
     init(database: AppDatabase) {
         self.database = database
@@ -32,8 +41,11 @@ final class StatusMonitor {
         }
     }
 
-    func schedule(root: String) {
+    func schedule(root: String, onlyWcDb: Bool = false) {
         let root = PathID.normalize(root)
+        if onlyWcDb, let until = suppressUntil[root], Date() < until {
+            return
+        }
         pending[root]?.cancel()
         let item = DispatchWorkItem { [weak self] in
             self?.scan(root: root)
@@ -44,30 +56,67 @@ final class StatusMonitor {
 
     func scan(root: String) {
         let root = PathID.normalize(root)
-        tasks[root]?.cancel()
+        tasks[root]?.forEach { $0.cancel() }
         let generation = (generations[root] ?? 0) + 1
         generations[root] = generation
-        let task = SvnTask()
-        tasks[root] = task
+        let statusTask = SvnTask()
+        let lockTask = SvnTask()
+        tasks[root] = [statusTask, lockTask]
         let exe = database.loadSettings().svnPath
+        let cwd = URL(fileURLWithPath: root)
         let args = SvnCommands.globals(interactive: false, username: nil, trust: false) + SvnCommands.status(root)
         let lockArgs = SvnCommands.globals(interactive: false, username: nil, trust: false) + SvnCommands.needsLock(root)
+
+        let group = DispatchGroup()
+        let resultLock = NSLock()
+        var lockResult: SvnResult?
+        var statusResult: SvnResult?
+
+        // needs-lock 决定「加锁」菜单是否可用，与 status 并行扫描以缩短大目录耗时。
+        group.enter()
         DispatchQueue.global(qos: .utility).async {
-            // needs-lock 决定「加锁」菜单是否可用，和状态一起刷
-            let lockResult = task.run(exe: exe, args: lockArgs, cwd: URL(fileURLWithPath: root)) { _ in }
-            let needsLock = lockResult.code == 0 ? SvnXML.parseNeedsLock(lockResult.stdoutText, cwd: URL(fileURLWithPath: root)) : []
-            let result = task.run(exe: exe, args: args, cwd: URL(fileURLWithPath: root)) { _ in }
-            DispatchQueue.main.async {
-                guard self.generations[root] == generation, !result.cancelled else { return }
-                guard result.code == 0 else {
-                    self.onStatus?("状态扫描失败：\(URL(fileURLWithPath: root).lastPathComponent)")
-                    AppLog.write("\(result.display) -> \(result.code)")
-                    return
-                }
-                let entries = SvnXML.parseStatus(result.stdoutText, cwd: URL(fileURLWithPath: root))
-                let badges = BadgeMap.make(entries: entries, root: root)
-                let realChangeCount = entries.filter { $0.badge != nil }.count
-                let unversionedPaths = entries.filter { $0.badge == .unversioned }.map(\.path)
+            let res = lockTask.run(exe: exe, args: lockArgs, cwd: cwd) { _ in }
+            resultLock.lock()
+            lockResult = res
+            resultLock.unlock()
+            group.leave()
+        }
+
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            let res = statusTask.run(exe: exe, args: args, cwd: cwd) { _ in }
+            resultLock.lock()
+            statusResult = res
+            resultLock.unlock()
+            group.leave()
+        }
+
+        group.notify(queue: .main) {
+            guard self.generations[root] == generation else { return }
+            self.tasks[root] = nil
+            // 抑制扫描本身对 .svn/wc.db 造成的紧随事件，避免死循环。
+            self.suppressUntil[root] = Date().addingTimeInterval(1.0)
+            guard let result = statusResult, !result.cancelled else { return }
+            guard result.code == 0 else {
+                self.onStatus?("状态扫描失败：\(cwd.lastPathComponent)")
+                AppLog.write("\(result.display) -> \(result.code)")
+                return
+            }
+            let needsLock = (lockResult?.code == 0)
+                ? SvnXML.parseNeedsLock(lockResult?.stdoutText ?? "", cwd: cwd).sorted()
+                : []
+            let entries = SvnXML.parseStatus(result.stdoutText, cwd: cwd)
+            let badges = BadgeMap.make(entries: entries, root: root)
+            let realChangeCount = entries.filter { $0.badge != nil }.count
+            let unversionedPaths = entries.filter { $0.badge == .unversioned }.map(\.path).sorted()
+            let signature = StatusSignature(
+                badges: badges,
+                needsLock: needsLock,
+                changeCount: realChangeCount,
+                unversionedPaths: unversionedPaths
+            )
+            if self.lastSignatures[root] != signature {
+                self.lastSignatures[root] = signature
                 self.database.replaceStatus(
                     root: root,
                     badges: badges,
@@ -76,8 +125,8 @@ final class StatusMonitor {
                     changeCount: realChangeCount,
                     unversionedPaths: unversionedPaths
                 )
-                self.onStatus?("已刷新 \(URL(fileURLWithPath: root).lastPathComponent)")
             }
+            self.onStatus?("已刷新 \(cwd.lastPathComponent)")
         }
     }
 
@@ -115,6 +164,10 @@ final class StatusMonitor {
         }
         streams[root] = nil
         boxes[root] = nil
+        tasks[root]?.forEach { $0.cancel() }
+        tasks[root] = nil
+        suppressUntil[root] = nil
+        lastSignatures[root] = nil
     }
 }
 
@@ -138,10 +191,11 @@ private func statusEventCallback(
     guard let info else { return }
     let box = Unmanaged<WatchBox>.fromOpaque(info).takeUnretainedValue()
     let paths = unsafeBitCast(eventPaths, to: NSArray.self) as? [String] ?? []
-    if !paths.isEmpty, paths.allSatisfy({ $0.contains("/.svn/") }) {
+    guard StatusEventFilter.shouldScheduleScan(paths: paths) else {
         return
     }
+    let onlyWcDb = !paths.isEmpty && paths.allSatisfy { $0.contains("/.svn/") }
     DispatchQueue.main.async {
-        box.monitor?.schedule(root: box.root)
+        box.monitor?.schedule(root: box.root, onlyWcDb: onlyWcDb)
     }
 }

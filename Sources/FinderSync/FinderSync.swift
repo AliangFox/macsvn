@@ -3,41 +3,56 @@ import FinderSync
 
 /// 菜单项 → 命令的映射。
 /// Finder 会把扩展返回的菜单复制到自己进程再显示，菜单项的 representedObject
-/// 在传递过程中会丢失。tag 是整型，能稳定保留，所以用「自增 tag → 命令」的全局表来还原。
+/// 在传递过程中会丢失。tag 是整型，能稳定保留，所以用「自增 tag → 命令」的定长 FIFO 缓存来还原。
 final class MenuInvocationStore {
     static let shared = MenuInvocationStore()
-    private var map: [Int: CommandInvocation] = [:]
-    private var next = 1
+    private let store = BoundedTagStore<CommandInvocation>(capacity: 800)
 
     func put(_ invocation: CommandInvocation) -> Int {
-        let tag = next
-        next += 1
-        map[tag] = invocation
-        if map.count > 800 { map.removeAll() }
-        return tag
+        store.put(invocation)
     }
 
-    func get(_ tag: Int) -> CommandInvocation? { map[tag] }
+    func get(_ tag: Int) -> CommandInvocation? {
+        store.get(tag)
+    }
 }
 
-fileprivate weak var liveController: FinderSyncController?
+private final class WeakController {
+    weak var value: FinderSyncController?
+    init(_ value: FinderSyncController) { self.value = value }
+}
+
+private struct FileStamp: Equatable {
+    let inode: UInt64
+    let modified: Date
+}
+
+fileprivate var activeControllers: [WeakController] = []
 fileprivate var retainedControllers: [FinderSyncController] = []
 
 @objc(FinderSync)
 final class FinderSyncController: FIFinderSync {
-    private let database = AppDatabase(root: SupportPaths.root)
+    private let database = AppDatabase(root: SupportPaths.root) { message in
+        FinderSyncLog.write("存储错误：\(message)")
+    }
     private var cache = StatusFile()
+    private var statusStamp: FileStamp?
+    private var settingsCache = AppSettings.detected
+    private var settingsStamp: FileStamp?
+    private var clipboardCache = ClipboardState()
+    private var clipboardStamp: FileStamp?
     private var showNormalBadge = false
     private var known: Set<URL> = []
     private var observerToken: UnsafeMutableRawPointer?
 
     override init() {
         super.init()
-        cache = database.loadStatus()
-        showNormalBadge = database.loadSettings().showNormalBadge
+        reloadCachesIfNeeded(force: true)
+        showNormalBadge = settingsCache.showNormalBadge
         applyRoots()
         installBadges()
-        liveController = self
+        activeControllers.removeAll { $0.value == nil }
+        activeControllers.append(WeakController(self))
         if retainedControllers.count >= 4 { retainedControllers.removeFirst() }
         retainedControllers.append(self)
         let center = CFNotificationCenterGetDarwinNotifyCenter()
@@ -62,7 +77,7 @@ final class FinderSyncController: FIFinderSync {
                 nil
             )
         }
-        if liveController === self { liveController = nil }
+        activeControllers.removeAll { $0.value == nil || $0.value === self }
     }
 
     override var toolbarItemName: String { "macsvn" }
@@ -77,7 +92,7 @@ final class FinderSyncController: FIFinderSync {
     }
 
     override func menu(for menuKind: FIMenuKind) -> NSMenu {
-        cache = database.loadStatus()
+        reloadCachesIfNeeded(force: false)
         let controller = FIFinderSyncController.default()
         switch menuKind {
         case .contextualMenuForItems:
@@ -85,8 +100,7 @@ final class FinderSyncController: FIFinderSync {
         case .contextualMenuForContainer, .contextualMenuForSidebar:
             return contextMenu(paths: controller.targetedURL().map { [$0.path] } ?? [])
         case .toolbarItemMenu:
-            let settings = database.loadSettings()
-            if settings.toolbarUsesSelection, let selected = controller.selectedItemURLs(), !selected.isEmpty {
+            if settingsCache.toolbarUsesSelection, let selected = controller.selectedItemURLs(), !selected.isEmpty {
                 return contextMenu(paths: selected.map(\.path))
             }
             return contextMenu(paths: controller.targetedURL().map { [$0.path] } ?? [])
@@ -101,10 +115,39 @@ final class FinderSyncController: FIFinderSync {
     }
 
     func reloadFromDisk() {
-        cache = database.loadStatus()
-        showNormalBadge = database.loadSettings().showNormalBadge
+        reloadCachesIfNeeded(force: true)
+        showNormalBadge = settingsCache.showNormalBadge
         applyRoots()
         known.forEach(applyBadge)
+    }
+
+    private func fileStamp(for fileName: String) -> FileStamp? {
+        let url = SupportPaths.root.appendingPathComponent(fileName)
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let modified = attrs[.modificationDate] as? Date else {
+            return nil
+        }
+        let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+        return FileStamp(inode: inode, modified: modified)
+    }
+
+    private func reloadCachesIfNeeded(force: Bool) {
+        let nextStatus = fileStamp(for: "status.json")
+        if force || nextStatus != statusStamp {
+            cache = database.loadStatus()
+            statusStamp = nextStatus
+        }
+        let nextSettings = fileStamp(for: "settings.json")
+        if force || nextSettings != settingsStamp {
+            settingsCache = database.loadSettings()
+            settingsStamp = nextSettings
+            showNormalBadge = settingsCache.showNormalBadge
+        }
+        let nextClipboard = fileStamp(for: "clipboard.json")
+        if force || nextClipboard != clipboardStamp {
+            clipboardCache = database.loadClipboard()
+            clipboardStamp = nextClipboard
+        }
     }
 
     private func applyRoots() {
@@ -145,12 +188,12 @@ final class FinderSyncController: FIFinderSync {
 
     /// 完整对齐 macSvn 文档的「macsvn 版本控制」右键菜单。
     private func contextMenu(paths: [String]) -> NSMenu {
-        let clipboard = database.loadClipboard()
+        let clipboard = clipboardCache
         let flags = MenuPolicy.flags(paths: paths, status: cache, clipboard: clipboard)
         if !flags.inWorkingCopy {
             return outsideMenu(paths: paths)
         }
-        let settings = database.loadSettings()
+        let settings = settingsCache
         let menu = NSMenu()
         menu.autoenablesItems = false
 
@@ -291,7 +334,7 @@ final class FinderSyncController: FIFinderSync {
         diff.autoenablesItems = false
         add(diff, "比较两者", .diffTwo, flags.diffTwo, paths)
         add(diff, "与 BASE 版本比较", .diffBase, flags.diffBase, paths)
-        let base = database.loadClipboard().compareBase
+        let base = clipboardCache.compareBase
         if flags.compareWith, let base {
             add(diff, "与「\(URL(fileURLWithPath: base).lastPathComponent)」比较", .compareWith, true, paths)
         }
@@ -410,23 +453,22 @@ private func darwinCallback(
     _ object: UnsafeRawPointer?,
     _ userInfo: CFDictionary?
 ) {
-    guard observer != nil, let controller = liveController else { return }
-    DispatchQueue.main.async { [weak controller] in
-        controller?.reloadFromDisk()
+    guard observer != nil else { return }
+    DispatchQueue.main.async {
+        activeControllers.removeAll { $0.value == nil }
+        for ref in activeControllers {
+            ref.value?.reloadFromDisk()
+        }
     }
 }
 
 enum FinderSyncLog {
+    private static let logger = FileLogger(
+        url: SupportPaths.root.appendingPathComponent("macsvn.log"),
+        label: "访达扩展"
+    )
+
     static func write(_ line: String) {
-        let url = SupportPaths.root.appendingPathComponent("macsvn.log")
-        let stamp = ISO8601DateFormatter().string(from: Date())
-        let text = "\(stamp) [访达扩展] \(line)\n"
-        if let handle = try? FileHandle(forWritingTo: url) {
-            _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: Data(text.utf8))
-            try? handle.close()
-        } else {
-            try? text.write(to: url, atomically: true, encoding: .utf8)
-        }
+        logger.write(line)
     }
 }

@@ -4,6 +4,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let database: AppDatabase
     private var statusItem: NSStatusItem?
     private let menu = NSMenu()
+    private var activeActivities: [String] = []
 
     init(database: AppDatabase) {
         self.database = database
@@ -24,17 +25,28 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
     }
 
+    func setActivity(_ activities: [String]) {
+        activeActivities = activities
+        configureButton()
+    }
+
     private func configureButton() {
         guard let button = statusItem?.button else { return }
-        if let symbol = NSImage(systemSymbolName: "arrow.triangle.branch", accessibilityDescription: "macsvn") {
+        let isBusy = !activeActivities.isEmpty
+        let symbolName = isBusy ? "arrow.triangle.2.circlepath" : "arrow.triangle.branch"
+        if let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: "macsvn") {
             let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
             let styled = symbol.withSymbolConfiguration(config) ?? symbol
             styled.isTemplate = true
             button.image = styled
         } else {
-            button.title = "S"
+            button.title = isBusy ? "…" : "S"
         }
-        button.toolTip = "macsvn 版本控制"
+        if isBusy {
+            button.toolTip = "macsvn 正在执行：\(activeActivities.joined(separator: "、"))"
+        } else {
+            button.toolTip = "macsvn 版本控制"
+        }
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -48,6 +60,16 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         let header = NSMenuItem(title: summaryTitle, action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
+
+        if !activeActivities.isEmpty {
+            let activityItem = NSMenuItem(
+                title: "正在执行：\(activeActivities.joined(separator: "、"))",
+                action: nil,
+                keyEquivalent: ""
+            )
+            activityItem.isEnabled = false
+            menu.addItem(activityItem)
+        }
 
         let openMain = NSMenuItem(title: "打开主窗口", action: #selector(openMainWindow), keyEquivalent: "")
         openMain.target = self

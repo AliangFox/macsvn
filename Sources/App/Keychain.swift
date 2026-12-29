@@ -42,17 +42,12 @@ enum KeychainPassword {
 }
 
 enum AppLog {
+    private static let logger = FileLogger(
+        url: SupportPaths.root.appendingPathComponent("macsvn.log"),
+        label: "主程序"
+    )
+
     static func write(_ line: String) {
-        let url = SupportPaths.root.appendingPathComponent("macsvn.log")
-        try? FileManager.default.createDirectory(at: SupportPaths.root, withIntermediateDirectories: true)
-        let stamp = ISO8601DateFormatter().string(from: Date())
-        let text = "\(stamp) \(line)\n"
-        if let handle = try? FileHandle(forWritingTo: url) {
-            _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: Data(text.utf8))
-            try? handle.close()
-        } else {
-            try? text.write(to: url, atomically: true, encoding: .utf8)
-        }
+        logger.write(line)
     }
 }

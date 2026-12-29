@@ -359,4 +359,44 @@ check(URLDisplay.decode(encodedURL) == decodedURL, "url decode chinese")
 check(URLDisplay.encodeForSvn(decodedURL) == encodedURL, "url encode chinese")
 check(URLDisplay.encodeForSvn(encodedURL) == encodedURL, "url encode no double-encoding")
 
+// v0.4.0 T4: BoundedTagStore FIFO 淘汰（不整表清空）
+let tagStore = BoundedTagStore<String>(capacity: 3)
+let t1 = tagStore.put("a")
+let t2 = tagStore.put("b")
+let t3 = tagStore.put("c")
+let t4 = tagStore.put("d")
+check(tagStore.count == 3, "bounded tag store caps at capacity")
+check(tagStore.get(t1) == nil, "oldest tag evicted")
+check(tagStore.get(t2) == "b" && tagStore.get(t3) == "c" && tagStore.get(t4) == "d", "newest tags retained")
+
+// v0.4.0 T6: StatusEventFilter 过滤 .svn/ 仅放行 wc.db / wc.db-wal
+check(!StatusEventFilter.shouldScheduleScan(paths: ["/wc/.svn/tmp/abc", "/wc/.svn/pristine/ab/123"]), "ignore svn tmp/pristine")
+check(StatusEventFilter.shouldScheduleScan(paths: ["/wc/.svn/wc.db"]), "allow wc.db changes")
+check(StatusEventFilter.shouldScheduleScan(paths: ["/wc/.svn/wc.db-wal"]), "allow wc.db-wal changes")
+check(StatusEventFilter.shouldScheduleScan(paths: ["/wc/.svn/tmp/x", "/wc/file.txt"]), "allow normal file alongside svn tmp")
+check(!StatusEventFilter.shouldScheduleScan(paths: ["/wc/.svn"]), "ignore bare .svn dir event")
+check(StatusEventFilter.shouldScheduleScan(paths: []), "empty event list schedules scan")
+
+// v0.4.0 T12: FileLogger 大小轮转
+let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("macsvn-corechecks-\(UUID().uuidString)")
+try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+defer { try? FileManager.default.removeItem(at: tempDir) }
+let logURL = tempDir.appendingPathComponent("macsvn.log")
+let backupURL = URL(fileURLWithPath: logURL.path + ".1")
+let logger = FileLogger(url: logURL, maxBytes: 120, label: "测试")
+logger.write(String(repeating: "A", count: 60))
+logger.write(String(repeating: "B", count: 60))
+check(FileManager.default.fileExists(atPath: backupURL.path), "logger rotates to .1 when exceeding maxBytes")
+let currentLog = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
+let backupLog = (try? String(contentsOf: backupURL, encoding: .utf8)) ?? ""
+check(currentLog.contains("[测试]") && currentLog.contains("BBBB"), "current log keeps newest line with label")
+check(backupLog.contains("AAAA"), "backup log preserves previous line")
+
+// v0.4.0 T5: AppDatabase 损坏 JSON 时上报错误而不是静默吞掉
+var dbErrors: [String] = []
+let badDB = AppDatabase(root: tempDir) { dbErrors.append($0) }
+try? Data("{broken json".utf8).write(to: tempDir.appendingPathComponent("settings.json"))
+_ = badDB.loadSettings()
+check(dbErrors.contains { $0.contains("settings.json") && $0.contains("解析") }, "corrupt json reports error")
+
 print("core checks passed")

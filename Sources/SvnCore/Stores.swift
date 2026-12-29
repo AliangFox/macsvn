@@ -2,18 +2,24 @@ import Foundation
 
 public final class AppDatabase {
     public let root: URL
+    public var onError: ((String) -> Void)?
     private let lock = NSLock()
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
 
-    public init(root: URL) {
+    public init(root: URL, onError: ((String) -> Void)? = nil) {
         self.root = root
+        self.onError = onError
         encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        } catch {
+            reportError("创建目录失败 \(root.path)：\(error.localizedDescription)")
+        }
     }
 
     public func loadSettings() -> AppSettings {
@@ -153,13 +159,43 @@ public final class AppDatabase {
 
     private func read<T: Decodable>(_ type: T.Type, file: String) -> T? {
         let url = root.appendingPathComponent(file)
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? decoder.decode(type, from: data)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            reportError("读取 \(file) 失败：\(error.localizedDescription)")
+            return nil
+        }
+        do {
+            return try decoder.decode(type, from: data)
+        } catch {
+            reportError("解析 \(file) 失败（已回退默认值）：\(error.localizedDescription)")
+            return nil
+        }
     }
 
     private func write<T: Encodable>(_ value: T, file: String) {
         let url = root.appendingPathComponent(file)
-        guard let data = try? encoder.encode(value) else { return }
-        try? data.write(to: url, options: .atomic)
+        let data: Data
+        do {
+            data = try encoder.encode(value)
+        } catch {
+            reportError("编码 \(file) 失败：\(error.localizedDescription)")
+            return
+        }
+        do {
+            try data.write(to: url, options: .atomic)
+        } catch {
+            reportError("写入 \(file) 失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func reportError(_ message: String) {
+        if let onError {
+            onError(message)
+        } else {
+            FileLogger(url: root.appendingPathComponent("macsvn.log"), label: "存储").write(message)
+        }
     }
 }

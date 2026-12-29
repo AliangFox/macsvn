@@ -18,7 +18,7 @@ permissions:
 jobs:
   build:
     name: Build macOS (${{ matrix.arch }})
-    runs-on: macos-latest
+    runs-on: macos-15
     strategy:
       fail-fast: false
       matrix:
@@ -91,6 +91,10 @@ jobs:
         run: |
           set -euo pipefail
           ./scripts/build-dmg.sh
+          file build/macsvn.app/Contents/MacOS/macsvn
+          file build/macsvn.app/Contents/PlugIns/FinderSync.appex/Contents/MacOS/FinderSync
+          lipo -archs build/macsvn.app/Contents/MacOS/macsvn
+          lipo -archs build/macsvn.app/Contents/PlugIns/FinderSync.appex/Contents/MacOS/FinderSync
           ls -lh dist/
 
       - name: Upload DMG artifact

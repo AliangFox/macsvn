@@ -157,6 +157,10 @@ final class SvnTask {
         proc.standardOutput = out
         proc.standardError = err
         proc.standardInput = FileHandle.nullDevice
+        let exitSemaphore = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in
+            exitSemaphore.signal()
+        }
         lock.lock()
         if cancelled {
             lock.unlock()
@@ -170,65 +174,102 @@ final class SvnTask {
             return SvnResult(code: 127, stdout: Data(), stderr: Data("无法启动 svn：\(error.localizedDescription)".utf8), display: display, cancelled: false)
         }
 
-        // 两条管道增量读取：长命令的输出实时进进度窗口。
-        // 读端设为非阻塞，主进程退出后再给残余数据 0.5 秒收尾时间就关闭读端，
-        // 不会因 svn 派生的子进程继承写端而永久阻塞（阻塞读 + readDataToEndOfFile 的问题）。
+        // 两条管道通过 DispatchSource 事件驱动增量读取，避免轮询休眠。
+        // 主进程退出后再给残余数据最多 0.5 秒收尾时间就取消读源，
+        // 避免 svn 派生的子进程继承写端导致永久阻塞。
         let box = OutputBox()
         let decoder = ChunkDecoder()
         let group = DispatchGroup()
-        for pipe in [out, err] {
+        let ioQueue = DispatchQueue(label: "local.macsvn.svnrunner.io", attributes: .concurrent)
+
+        var activeSources: [DispatchSourceRead] = []
+        let sourceLock = NSLock()
+
+        func attachReader(pipe: Pipe, isStdout: Bool) {
             group.enter()
-            DispatchQueue.global().async {
-                var collected = Data()
-                let fd = pipe.fileHandleForReading.fileDescriptor
-                _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+            let fd = pipe.fileHandleForReading.fileDescriptor
+            _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+            let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: ioQueue)
+            var collected = Data()
+            let stateLock = NSLock()
+            var finished = false
+
+            func finish() {
+                stateLock.lock()
+                guard !finished else {
+                    stateLock.unlock()
+                    return
+                }
+                finished = true
+                let finalData = collected
+                stateLock.unlock()
+                if isStdout {
+                    box.stdout = finalData
+                    let tail = decoder.flush()
+                    if !tail.isEmpty {
+                        DispatchQueue.main.async { onChunk(tail) }
+                    }
+                } else {
+                    box.stderr = finalData
+                }
+                group.leave()
+            }
+
+            source.setCancelHandler {
+                finish()
+            }
+
+            source.setEventHandler {
                 var buffer = [UInt8](repeating: 0, count: 65536)
-                var drainDeadline: Date?
                 while true {
                     let count = Darwin.read(fd, &buffer, buffer.count)
                     if count > 0 {
-                        drainDeadline = nil
                         let chunk = Data(buffer.prefix(count))
+                        stateLock.lock()
                         collected.append(chunk)
-                        if pipe === out {
+                        stateLock.unlock()
+                        if isStdout {
                             let piece = decoder.decode(chunk)
                             if !piece.isEmpty {
                                 DispatchQueue.main.async { onChunk(piece) }
                             }
                         }
                     } else if count == 0 {
-                        break // EOF：所有写端都已关闭
+                        source.cancel()
+                        return
                     } else if errno == EINTR {
                         continue
                     } else if errno == EAGAIN {
-                        if proc.isRunning {
-                            Thread.sleep(forTimeInterval: 0.02)
-                            continue
-                        }
-                        let deadline = drainDeadline ?? Date().addingTimeInterval(0.5)
-                        drainDeadline = deadline
-                        if Date() < deadline {
-                            Thread.sleep(forTimeInterval: 0.02)
-                            continue
-                        }
-                        break // 主进程已退出且管道暂时无数据：放弃等待孙进程持有的写端
+                        return
                     } else {
-                        break
+                        source.cancel()
+                        return
                     }
                 }
-                if pipe === out {
-                    box.stdout = collected
-                    let tail = decoder.flush()
-                    if !tail.isEmpty {
-                        DispatchQueue.main.async { onChunk(tail) }
-                    }
-                } else {
-                    box.stderr = collected
-                }
-                group.leave()
             }
+
+            sourceLock.lock()
+            activeSources.append(source)
+            sourceLock.unlock()
+            source.resume()
         }
-        group.wait()
+
+        attachReader(pipe: out, isStdout: true)
+        attachReader(pipe: err, isStdout: false)
+
+        exitSemaphore.wait()
+
+        // 主进程已退出，若 0.5 秒内管道仍未收到 EOF（孙进程持有写端），主动取消读源。
+        if group.wait(timeout: .now() + 0.5) == .timedOut {
+            sourceLock.lock()
+            let sourcesToCancel = activeSources
+            sourceLock.unlock()
+            for source in sourcesToCancel where !source.isCancelled {
+                source.cancel()
+            }
+            group.wait()
+        }
+
         proc.waitUntilExit()
         let cancelled = proc.terminationReason == .uncaughtSignal
         return SvnResult(

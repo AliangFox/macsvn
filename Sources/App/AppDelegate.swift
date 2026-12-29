@@ -16,7 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menuBar.setVisible(database.loadSettings().showMenuBarItem)
         MainMenuBuilder.install(target: self)
 
-        CommandCenter.shared.configure(database: database, monitor: monitor, main: main)
+        CommandCenter.shared.configure(database: database, monitor: monitor, main: main, menuBar: menuBar)
         monitor.onStatus = { [weak main] text in
             main?.setStatus(text)
             main?.reload()
