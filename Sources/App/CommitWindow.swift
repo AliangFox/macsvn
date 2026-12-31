@@ -45,6 +45,7 @@ final class CommitWindow: NSWindowController, NSTableViewDataSource, NSTableView
     private let contextOpenItem = NSMenuItem(title: "对比差异", action: nil, keyEquivalent: "")
     private let contextRevealItem = NSMenuItem(title: "在访达中显示", action: nil, keyEquivalent: "")
     private var isSubmitting = false
+    private var autoCloseWorkItem: DispatchWorkItem?
 
     private lazy var checkAllBtn = makeQuickButton("全选", #selector(selectAllItems))
     private lazy var checkNoneBtn = makeQuickButton("全不选", #selector(deselectAllItems))
@@ -601,9 +602,19 @@ final class CommitWindow: NSWindowController, NSTableViewDataSource, NSTableView
                 if succeeded {
                     self.progressSpinner.stopAnimation(nil)
                     self.progressSpinner.isHidden = true
-                    self.progressLabel.stringValue = alertTitle ?? "提交成功"
-                    Dialog.info(alertTitle ?? "提交成功", alertDetail ?? "提交已完成。")
-                    self.close()
+                    self.progressLabel.textColor = .systemGreen
+                    self.progressLabel.stringValue = alertDetail ?? (alertTitle ?? "✓ 提交成功")
+                    self.button.title = "已完成"
+                    self.button.isEnabled = false
+                    self.cancelBtn.title = "关闭"
+                    self.cancelBtn.isEnabled = true
+                    self.isSubmitting = false
+                    self.autoCloseWorkItem?.cancel()
+                    let work = DispatchWorkItem { [weak self] in
+                        self?.close()
+                    }
+                    self.autoCloseWorkItem = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
                 } else {
                     self.setSubmitting(false, status: "")
                     if let alertTitle, let alertDetail {
@@ -616,19 +627,25 @@ final class CommitWindow: NSWindowController, NSTableViewDataSource, NSTableView
 
     @objc private func cancel() {
         guard !isSubmitting else { return }
+        autoCloseWorkItem?.cancel()
+        autoCloseWorkItem = nil
         close()
     }
 
     private func setSubmitting(_ submitting: Bool, status: String) {
         isSubmitting = submitting
         if submitting {
+            autoCloseWorkItem?.cancel()
+            autoCloseWorkItem = nil
             hintLabel.isHidden = true
             progressSpinner.isHidden = false
             progressSpinner.startAnimation(nil)
+            progressLabel.textColor = .labelColor
             progressLabel.stringValue = status
             progressLabel.isHidden = false
             button.title = "提交中…"
             button.isEnabled = false
+            cancelBtn.title = "取消"
             cancelBtn.isEnabled = false
             message.isEditable = false
             table.isEnabled = false

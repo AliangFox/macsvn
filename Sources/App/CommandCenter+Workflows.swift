@@ -61,10 +61,10 @@ extension CommandCenter {
                             self.database?.rememberCommitMessage(message)
                             if let revision = CommitOutput.revision(from: result.combinedText) {
                                 self.main?.setStatus("提交完成 r\(revision)")
-                                completion(true, "提交成功", "已提交至版本库（r\(revision)），共 \(commitPaths.count) 项。")
+                                completion(true, "提交成功", "✓ 已提交 r\(revision)（共 \(commitPaths.count) 项）")
                             } else {
                                 self.main?.setStatus("提交完成")
-                                completion(true, "提交成功", "已提交至版本库，共 \(commitPaths.count) 项。")
+                                completion(true, "提交成功", "✓ 已提交（共 \(commitPaths.count) 项）")
                             }
                         }
                     }
