@@ -54,7 +54,7 @@ final class StatusMonitor {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: item)
     }
 
-    func scan(root: String) {
+    func scan(root: String, force: Bool = false) {
         let root = PathID.normalize(root)
         tasks[root]?.forEach { $0.cancel() }
         let generation = (generations[root] ?? 0) + 1
@@ -115,7 +115,7 @@ final class StatusMonitor {
                 changeCount: realChangeCount,
                 unversionedPaths: unversionedPaths
             )
-            if self.lastSignatures[root] != signature {
+            if force || self.lastSignatures[root] != signature {
                 self.lastSignatures[root] = signature
                 self.database.replaceStatus(
                     root: root,

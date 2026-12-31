@@ -39,17 +39,32 @@ extension CommandCenter {
                 onShowLog: { [weak self] in
                     self?.showLog(target.targetPath, cwd: cwd)
                 },
-                onCommit: { [weak self] message, chosen, unversionedToAdd, missingToDelete in
-                    guard let self else { return }
+                onCommit: { [weak self] message, chosen, unversionedToAdd, missingToDelete, onStep, completion in
+                    guard let self else {
+                        completion(false, nil, nil)
+                        return
+                    }
                     let doCommit: ([String]) -> Void = { commitPaths in
-                        self.launch(title: "提交", actionArgs: SvnCommands.commit(commitPaths, message: message), cwd: cwd, write: true, password: nil, username: nil, trust: false, promptsLeft: 2) { result in
-                            self.monitor?.scan(root: cwd.path)
-                            guard result.code == 0 else { return }
+                        onStep("正在提交 \(commitPaths.count) 项…")
+                        self.launch(title: "提交", actionArgs: SvnCommands.commit(commitPaths, message: message), cwd: cwd, write: true, password: nil, username: nil, trust: false, promptsLeft: 2, quiet: true) { result in
+                            self.monitor?.scan(root: cwd.path, force: true)
+                            if result.cancelled {
+                                self.main?.setStatus("提交已取消")
+                                completion(false, nil, nil)
+                                return
+                            }
+                            guard result.code == 0 else {
+                                self.main?.setStatus("提交失败（退出码 \(result.code)）")
+                                completion(false, "提交失败", result.combinedText.isEmpty ? "退出码 \(result.code)" : result.combinedText)
+                                return
+                            }
                             self.database?.rememberCommitMessage(message)
                             if let revision = CommitOutput.revision(from: result.combinedText) {
                                 self.main?.setStatus("提交完成 r\(revision)")
+                                completion(true, "提交成功", "已提交至版本库（r\(revision)），共 \(commitPaths.count) 项。")
                             } else {
                                 self.main?.setStatus("提交完成")
+                                completion(true, "提交成功", "已提交至版本库，共 \(commitPaths.count) 项。")
                             }
                         }
                     }
@@ -58,6 +73,7 @@ extension CommandCenter {
                             doCommit(paths)
                             return
                         }
+                        onStep("正在检查缺失文件…")
                         self.launch(title: "读取状态", actionArgs: SvnCommands.status(cwd.path), cwd: cwd, write: false, password: nil, username: nil, trust: false, promptsLeft: 1, quiet: true) { statusRes in
                             let all = statusRes.code == 0 ? SvnXML.parseStatus(statusRes.stdoutText, cwd: cwd) : []
                             let byPath = Dictionary(uniqueKeysWithValues: all.map { (PathID.normalize($0.path), $0) })
@@ -68,10 +84,11 @@ extension CommandCenter {
                                     doCommit(paths)
                                     return
                                 }
+                                onStep("正在标记删除 \(toDelete.count) 项…")
                                 self.launch(title: "标记删除", actionArgs: SvnCommands.delete(toDelete), cwd: cwd, write: true, password: nil, username: nil, trust: false, promptsLeft: 1, quiet: true) { delRes in
                                     guard delRes.code == 0 else {
-                                        self.monitor?.scan(root: cwd.path)
-                                        Dialog.info("标记删除失败", delRes.combinedText)
+                                        self.monitor?.scan(root: cwd.path, force: true)
+                                        completion(false, "标记删除失败", delRes.combinedText)
                                         return
                                     }
                                     doCommit(paths.filter { p in !toRevert.contains(where: { r in PathID.normalize(r) == PathID.normalize(p) }) })
@@ -80,10 +97,11 @@ extension CommandCenter {
                             if toRevert.isEmpty {
                                 finish()
                             } else {
+                                onStep("正在撤销增加 \(toRevert.count) 项…")
                                 self.launch(title: "撤销增加", actionArgs: SvnCommands.revert(toRevert, recursive: false), cwd: cwd, write: true, password: nil, username: nil, trust: false, promptsLeft: 1, quiet: true) { revRes in
                                     guard revRes.code == 0 else {
-                                        self.monitor?.scan(root: cwd.path)
-                                        Dialog.info("撤销增加失败", revRes.combinedText)
+                                        self.monitor?.scan(root: cwd.path, force: true)
+                                        completion(false, "撤销增加失败", revRes.combinedText)
                                         return
                                     }
                                     finish()
@@ -94,10 +112,11 @@ extension CommandCenter {
                     if unversionedToAdd.isEmpty {
                         markDeleted(chosen)
                     } else {
+                        onStep("正在纳入版本控制 \(unversionedToAdd.count) 项…")
                         self.launch(title: "纳入版本控制", actionArgs: SvnCommands.add(unversionedToAdd, depth: "infinity"), cwd: cwd, write: true, password: nil, username: nil, trust: false, promptsLeft: 1, quiet: true) { addRes in
                             guard addRes.code == 0 else {
-                                self.monitor?.scan(root: cwd.path)
-                                Dialog.info("添加未版本化文件失败", addRes.combinedText)
+                                self.monitor?.scan(root: cwd.path, force: true)
+                                completion(false, "添加未版本化文件失败", addRes.combinedText)
                                 return
                             }
                             let commitPaths = CommitOutput.mergeAddedAncestors(
@@ -262,9 +281,9 @@ extension CommandCenter {
         guard let database else { return }
         let roots = Set(paths.compactMap { database.workingCopy(containing: $0)?.path })
         if roots.isEmpty {
-            database.loadWorkingCopies().forEach { monitor?.scan(root: $0.path) }
+            database.loadWorkingCopies().forEach { monitor?.scan(root: $0.path, force: true) }
         } else {
-            roots.forEach { monitor?.scan(root: $0) }
+            roots.forEach { monitor?.scan(root: $0, force: true) }
         }
     }
 

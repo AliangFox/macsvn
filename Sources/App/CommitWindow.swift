@@ -23,7 +23,14 @@ final class CommitWindow: NSWindowController, NSTableViewDataSource, NSTableView
     private let history: [String]
     private let onDiff: ((StatusEntry) -> Void)?
     private let onShowLog: (() -> Void)?
-    private let onCommit: (String, [String], [String], [String]) -> Void
+    private let onCommit: (
+        _ message: String,
+        _ pathsToCommit: [String],
+        _ unversionedToAdd: [String],
+        _ missingToDelete: [String],
+        _ onStep: @escaping (String) -> Void,
+        _ completion: @escaping (_ succeeded: Bool, _ title: String?, _ detail: String?) -> Void
+    ) -> Void
 
     private let table = CommitTableView()
     private let messageScroll = NSTextView.scrollableTextView()
@@ -31,9 +38,13 @@ final class CommitWindow: NSWindowController, NSTableViewDataSource, NSTableView
     private let showUnversionedCheck = NSButton(checkboxWithTitle: "显示未版本化文件", target: nil, action: nil)
     private let countLabel = NSTextField(labelWithString: "")
     private let hintLabel = NSTextField(labelWithString: "")
+    private let progressSpinner = NSProgressIndicator()
+    private let progressLabel = NSTextField(labelWithString: "")
     private let button = NSButton(title: "提交", target: nil, action: nil)
+    private let cancelBtn = NSButton(title: "取消", target: nil, action: nil)
     private let contextOpenItem = NSMenuItem(title: "对比差异", action: nil, keyEquivalent: "")
     private let contextRevealItem = NSMenuItem(title: "在访达中显示", action: nil, keyEquivalent: "")
+    private var isSubmitting = false
 
     private lazy var checkAllBtn = makeQuickButton("全选", #selector(selectAllItems))
     private lazy var checkNoneBtn = makeQuickButton("全不选", #selector(deselectAllItems))
@@ -52,7 +63,14 @@ final class CommitWindow: NSWindowController, NSTableViewDataSource, NSTableView
         history: [String],
         onDiff: ((StatusEntry) -> Void)? = nil,
         onShowLog: (() -> Void)? = nil,
-        onCommit: @escaping (_ message: String, _ pathsToCommit: [String], _ unversionedToAdd: [String], _ missingToDelete: [String]) -> Void
+        onCommit: @escaping (
+            _ message: String,
+            _ pathsToCommit: [String],
+            _ unversionedToAdd: [String],
+            _ missingToDelete: [String],
+            _ onStep: @escaping (String) -> Void,
+            _ completion: @escaping (_ succeeded: Bool, _ title: String?, _ detail: String?) -> Void
+        ) -> Void
     ) {
         self.target = target
         self.history = history
@@ -260,6 +278,15 @@ final class CommitWindow: NSWindowController, NSTableViewDataSource, NSTableView
         hintLabel.font = NSFont.systemFont(ofSize: 11)
         hintLabel.textColor = .secondaryLabelColor
 
+        progressSpinner.style = .spinning
+        progressSpinner.controlSize = .small
+        progressSpinner.isDisplayedWhenStopped = false
+        progressSpinner.isHidden = true
+
+        progressLabel.font = NSFont.systemFont(ofSize: 11.5)
+        progressLabel.textColor = .labelColor
+        progressLabel.isHidden = true
+
         var footerLeft: [NSView] = []
         if onShowLog != nil {
             let logBtn = NSButton(title: "显示日志…", target: self, action: #selector(showLogAction))
@@ -267,13 +294,16 @@ final class CommitWindow: NSWindowController, NSTableViewDataSource, NSTableView
             footerLeft.append(logBtn)
         }
         footerLeft.append(hintLabel)
+        footerLeft.append(progressSpinner)
+        footerLeft.append(progressLabel)
 
         button.target = self
         button.action = #selector(commit)
         button.bezelStyle = .rounded
         button.keyEquivalent = "\r"
         button.keyEquivalentModifierMask = [.command]
-        let cancelBtn = NSButton(title: "取消", target: self, action: #selector(cancel))
+        cancelBtn.target = self
+        cancelBtn.action = #selector(cancel)
         cancelBtn.bezelStyle = .rounded
         let spacer3 = NSView()
         spacer3.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -549,19 +579,85 @@ final class CommitWindow: NSWindowController, NSTableViewDataSource, NSTableView
     }
 
     @objc private func commit() {
+        guard !isSubmitting else { return }
         let text = message.string.trimmingCharacters(in: .whitespacesAndNewlines)
         let selected = visibleIndices.compactMap { checks[$0] ? entries[$0] : nil }
         guard !text.isEmpty, !selected.isEmpty else { return }
         let toAdd = selected.filter { $0.item == "unversioned" }.map(\.path)
         let toDelete = selected.filter { $0.item == "missing" }.map(\.path)
         let allPaths = selected.map(\.path)
-        onCommit(text, allPaths, toAdd, toDelete)
+        setSubmitting(true, status: "正在提交…")
+        onCommit(
+            text,
+            allPaths,
+            toAdd,
+            toDelete,
+            { [weak self] stepText in
+                guard let self, self.isSubmitting else { return }
+                self.progressLabel.stringValue = stepText
+            },
+            { [weak self] succeeded, alertTitle, alertDetail in
+                guard let self else { return }
+                if succeeded {
+                    self.progressSpinner.stopAnimation(nil)
+                    self.progressSpinner.isHidden = true
+                    self.progressLabel.stringValue = alertTitle ?? "提交成功"
+                    Dialog.info(alertTitle ?? "提交成功", alertDetail ?? "提交已完成。")
+                    self.close()
+                } else {
+                    self.setSubmitting(false, status: "")
+                    if let alertTitle, let alertDetail {
+                        Dialog.info(alertTitle, alertDetail)
+                    }
+                }
+            }
+        )
+    }
+
+    @objc private func cancel() {
+        guard !isSubmitting else { return }
         close()
     }
 
-    @objc private func cancel() { close() }
+    private func setSubmitting(_ submitting: Bool, status: String) {
+        isSubmitting = submitting
+        if submitting {
+            hintLabel.isHidden = true
+            progressSpinner.isHidden = false
+            progressSpinner.startAnimation(nil)
+            progressLabel.stringValue = status
+            progressLabel.isHidden = false
+            button.title = "提交中…"
+            button.isEnabled = false
+            cancelBtn.isEnabled = false
+            message.isEditable = false
+            table.isEnabled = false
+            showUnversionedCheck.isEnabled = false
+            checkAllBtn.isEnabled = false
+            checkNoneBtn.isEnabled = false
+            checkUnversionedBtn.isEnabled = false
+            checkVersionedBtn.isEnabled = false
+            checkAddedBtn.isEnabled = false
+            checkDeletedBtn.isEnabled = false
+            checkModifiedBtn.isEnabled = false
+            checkFilesBtn.isEnabled = false
+            checkDirsBtn.isEnabled = false
+        } else {
+            progressSpinner.stopAnimation(nil)
+            progressSpinner.isHidden = true
+            progressLabel.isHidden = true
+            hintLabel.isHidden = false
+            button.title = "提交"
+            cancelBtn.isEnabled = true
+            message.isEditable = true
+            table.isEnabled = true
+            showUnversionedCheck.isEnabled = true
+            refreshState()
+        }
+    }
 
     private func refreshState() {
+        if isSubmitting { return }
         let text = message.string.trimmingCharacters(in: .whitespacesAndNewlines)
         let selectedIndices = visibleIndices.filter { checks[$0] }
         let selectedCount = selectedIndices.count
